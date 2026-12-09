@@ -214,6 +214,21 @@ final class CursorLineTailTests {
         #expect(t.buffer.x == 29)
     }
 
+    // OSC 133 marks past the cut were clamped to it: they go back where they were.
+    @Test func promptMarksComeBackWithTheLine() {
+        let t = make(cols: 80)
+        // A prompt with a right-side part at column 50, the cursor after "$ ".
+        t.feed(text: "\u{1b}]133;A\u{07}$ \u{1b}[51G\u{1b}]133;A;k=r\u{07}[right]\u{1b}[3G")
+        let line = { t.buffer.lines [t.buffer.yBase + t.buffer.y] }
+        let before = line().semanticMarks
+        #expect(before.contains { $0.kind == .right && $0.column == 50 })
+        t.resize(cols: 12, rows: 6)
+        #expect(line().semanticMarks.allSatisfy { $0.column <= 11 })
+        t.resize(cols: 80, rows: 6)
+        #expect(text(t, 0).hasSuffix("[right]"))
+        #expect(line().semanticMarks == before)
+    }
+
     @Test func clearingDropsWhatWasKept() {
         let t = make(cols: 80)
         t.feed(text: "\u{1b}[50Gtail-text\r")

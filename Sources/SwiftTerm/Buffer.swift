@@ -1242,6 +1242,8 @@ public final class Buffer {
         var width: Int
         let full: BufferLine
         let fullLength: Int
+        /// Its OSC 133 marks before the cut (the trim clamps them to the cut).
+        let marks: [SemanticMark]
         let cursorColumns: Int
         let savedColumns: Int?
         var savedXAfterCut = -1
@@ -1302,7 +1304,7 @@ public final class Buffer {
         full.images = nil
         cutCursorLine = CutCursorLine (line: line, recycled: line.recycleGeneration, generation: 0,
                                        width: newCols, full: full, fullLength: length,
-                                       cursorColumns: cursorColumns, savedColumns: savedColumns)
+                                       marks: line.semanticMarks, cursorColumns: cursorColumns, savedColumns: savedColumns)
     }
 
     /// After a widening (its lines already widened): the cut line gets its
@@ -1312,6 +1314,7 @@ public final class Buffer {
         let end = min (cut.fullLength, newCols)
         if end > cut.width {
             cut.line.copyFrom (cut.full, srcCol: cut.width, dstCol: cut.width, len: end - cut.width)
+            cut.line.restoreSemanticMarks (cut.marks, width: newCols)
         }
         if cut.fullLength <= newCols {
             cutCursorLine = nil
