@@ -157,11 +157,12 @@ public protocol TerminalDelegate: AnyObject {
     func cursorStyleChanged (source: Terminal, newStyle: CursorStyle)
     
     /**
-     * This method is invoked when the client application has issued a command to report
-     * its current working directory (this is done with the OSC 7 command).   The value can be
-     * read by accessing the `hostCurrentDirectory` property.
+     * Invoked when the client application reports its working directory with OSC 7.
+     * A full terminal reset (RIS) that clears the directory also invokes this method.
+     * Read the current value from `source.hostCurrentDirectory`, which is nil after
+     * the reset.
      *
-     * The default implementaiton does nothing.
+     * The default implementation does nothing.
      */
     func hostCurrentDirectoryUpdated (source: Terminal)
     
@@ -4326,8 +4327,8 @@ open class Terminal {
         /// Parses the dimension specification ("auto", "N%", "Npx" or "N") and returns the enum value for it
         /// puts some artificial limits, to prevent bloat or attacks
         func parseDimension(_ kv: [String:String], key: String) -> ImageSizeRequest {
-            let artificialDimensionSizeLimit = 1024*4
-            let artificialColumnLimit = 200
+            let artificialDimensionSizeLimit = options.inlineImages.maximumDisplayDimension
+            let artificialColumnLimit = options.inlineImages.maximumExplicitColumns
             
             guard let v = kv [key] else {
                 return .auto
@@ -4338,10 +4339,10 @@ open class Terminal {
                 return .auto
             }
             if v.hasSuffix("px") {
-                if let n = Int (v.dropLast(2)), n > 0, n < artificialDimensionSizeLimit { return .pixels (n) }
+                if let n = Int (v.dropLast(2)), n > 0, n <= artificialDimensionSizeLimit { return .pixels (n) }
                 return .auto
             }
-            if let n = Int (v), n > 0, n < artificialColumnLimit { return .cells(n) }
+            if let n = Int (v), n > 0, n <= artificialColumnLimit { return .cells(n) }
             return .auto
         }
         
@@ -5787,29 +5788,25 @@ open class Terminal {
             // https://marc.info/?l=bugtraq&m=104612710031920&w=2
             sendResponse (cc.OSC, "l", cc.ST)
         case [22, 0], [22, 0, 0]:
-            pushTitle(&terminalTitleStack, terminalTitle)
-            pushTitle(&terminalIconStack, iconTitle)
+            Self.pushTitleStack(&terminalTitleStack, value: terminalTitle)
+            Self.pushTitleStack(&terminalIconStack, value: iconTitle)
         case [22, 1]:
-            pushTitle(&terminalIconStack, iconTitle)
+            Self.pushTitleStack(&terminalIconStack, value: iconTitle)
         case [22, 2]:
-            pushTitle(&terminalTitleStack, terminalTitle)
+            Self.pushTitleStack(&terminalTitleStack, value: terminalTitle)
         case [23, 0], [23, 0, 0]:
-            if let nt = terminalTitleStack.last {
-                terminalTitleStack = terminalTitleStack.dropLast()
+            if let nt = terminalTitleStack.popLast() {
                 setTitle(text: nt)
             }
-            if let nt = terminalIconStack.last {
-                terminalIconStack = terminalIconStack.dropLast()
+            if let nt = terminalIconStack.popLast() {
                 setIconTitle(text: nt)
             }
         case [23, 1]:
-            if let nt = terminalIconStack.last {
-                terminalIconStack = terminalIconStack.dropLast()
+            if let nt = terminalIconStack.popLast() {
                 setIconTitle(text: nt)
             }
         case [23, 2]:
-            if let nt = terminalTitleStack.last {
-                terminalTitleStack = terminalTitleStack.dropLast()
+            if let nt = terminalTitleStack.popLast() {
                 setTitle(text: nt)
             }
 
@@ -8591,6 +8588,7 @@ open class Terminal {
         options.rows = rows
         options.cols = cols
         let savedCursorHidden = cursorHidden
+        let hadDirectory = hostCurrentDirectory != nil
         setup (isReset: true)
         clearAllKittyImages()
         cursorHidden = savedCursorHidden
@@ -8604,6 +8602,9 @@ open class Terminal {
         // contentOffset of a buffer that no longer exists and renders blank until
         // some unrelated layout pass happens to correct it.
         tdel?.bufferActivated (source: self)
+        if hadDirectory {
+            tdel?.hostCurrentDirectoryUpdated(source: self)
+        }
     }
 
     // Support for:
@@ -9649,19 +9650,19 @@ open class Terminal {
         fatalError("Color matching is not implemented")
     }
     
+    static let maximumTitleStackDepth = 64
+
     var terminalTitle: String = ""              // The Xterm terminal title
     var iconTitle: String = ""                  // The Xterm minimized window title
-    /// Title stacks hold at most this many (as xterm): a program pushing
-    /// without end can't grow them without limit.
-    static let titleStackLimit = 10
-
-    func pushTitle(_ stack: inout [String], _ title: String) {
-        stack.append(title)
-        if stack.count > Terminal.titleStackLimit { stack.removeFirst(stack.count - Terminal.titleStackLimit) }
-    }
-
     var terminalTitleStack: [String] = []
     var terminalIconStack: [String] = []
+
+    private static func pushTitleStack(_ stack: inout [String], value: String) {
+        if stack.count >= maximumTitleStackDepth {
+            stack.removeFirst(stack.count - maximumTitleStackDepth + 1)
+        }
+        stack.append(value)
+    }
     
     public func setTitle (text: String)
     {
@@ -10016,15 +10017,21 @@ open class Terminal {
                                                        limitedBy: lineMap.text.endIndex) else {
             return nil
         }
+        // A match can start inside the target Character (for example after a
+        // Unicode Prepend scalar like U+0600), where lowerBound > lastTargetIndex
+        // while still inside lastTarget's Character.
+        let lastTargetEnd = lastTargetIndex < lineMap.text.endIndex
+            ? lineMap.text.index(after: lastTargetIndex)
+            : lineMap.text.endIndex
 
         let matches = Self.ghosttyImplicitLinkMatches(in: lineMap.text, using: regex)
         for match in matches {
             guard match.range.length > 0,
-                  let textRange = Range(match.range, in: lineMap.text)
+                  let textRange = lineMap.text.scalarRange(for: match.range)
             else {
                 continue
             }
-            if textRange.lowerBound > lastTargetIndex {
+            if textRange.lowerBound >= lastTargetEnd {
                 break
             }
             if textRange.upperBound <= firstTargetIndex || suppressGhosttyLikeMatch(textRange, in: lineMap.text) {
@@ -10482,10 +10489,13 @@ open class Terminal {
 
     private func suppressGhosttyLikeMatch(_ range: Range<String.Index>, in text: String) -> Bool
     {
-        guard range.lowerBound > text.startIndex else {
+        // A match can start inside a Character: U+0600 joins the letter after
+        // it. Then no Character ends before the match, so step by scalar.
+        let scalars = text.unicodeScalars
+        guard range.lowerBound > scalars.startIndex else {
             return false
         }
-        return text[text.index(before: range.lowerBound)] == "$"
+        return scalars[scalars.index(before: range.lowerBound)] == "$"
     }
 
 #endif

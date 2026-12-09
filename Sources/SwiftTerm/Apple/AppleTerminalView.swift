@@ -16,6 +16,9 @@ import MetalKit
 #if canImport(ImageIO)
 import ImageIO
 #endif
+#if canImport(os)
+import os.log
+#endif
 import SwiftUI
 
 let SwiftTermUnderlineStyleKey = NSAttributedString.Key("SwiftTermUnderlineStyle")
@@ -44,6 +47,35 @@ func terminalDevicePixelIndex(pointOffset: CGFloat, scale: CGFloat, pixelCount: 
     guard value > 0 else { return 0 }
     guard value < CGFloat(pixelCount) else { return pixelCount - 1 }
     return Int(value)
+}
+
+func terminalCellIndex(
+    offset: CGFloat,
+    cellSize: CGFloat,
+    minIndex: Int = 0,
+    maxIndex: Int
+) -> Int {
+    let upper = max(minIndex, maxIndex)
+    let fallback = min(max(0, minIndex), upper)
+    guard !offset.isNaN, cellSize.isFinite, cellSize > 0 else {
+        return fallback
+    }
+    if offset.isInfinite {
+        return offset > 0 ? upper : minIndex
+    }
+    let raw = offset / cellSize
+    guard raw.isFinite else {
+        return offset >= 0 ? upper : minIndex
+    }
+    if raw <= CGFloat(minIndex) {
+        return minIndex
+    }
+    // CGFloat(Int.max) rounds up to 2^63, which traps when converted to Int.
+    let maxSafeFloat = CGFloat(Int.max).nextDown
+    if raw >= min(CGFloat(upper), maxSafeFloat) {
+        return upper
+    }
+    return min(max(minIndex, Int(raw)), upper)
 }
 
 #if os(iOS) || os(visionOS)
@@ -2368,14 +2400,22 @@ extension TerminalView {
         let cellWidth = "W".size(withAttributes: fontAttributes).width
         #endif
         // Snap to pixel grid to avoid sub-pixel seams between adjacent cells
-        let scale = backingScaleFactor()
+        let scale = sanitizedBackingScale()
         // Remembered so the grid can be re-snapped when the view moves to a
         // screen with a different pixel density; see
         // `remeasureCellDimensionIfBackingScaleChanged`.
         cellDimensionBackingScale = scale
         let snappedWidth = (cellWidth * scale).rounded() / scale
         let snappedHeight = ceil(cellHeight * scale) / scale
-        return CellDimension(width: max(1, snappedWidth), height: max(min(snappedHeight, 8192), 1))
+        let safeWidth = snappedWidth.isNaN ? 1 : min(max(1, snappedWidth), 8192)
+        let safeHeight = snappedHeight.isNaN ? 1 : min(max(1, snappedHeight), 8192)
+        return CellDimension(width: safeWidth, height: safeHeight)
+    }
+
+    private func sanitizedBackingScale () -> CGFloat
+    {
+        let rawScale = backingScaleFactor()
+        return rawScale.isFinite && rawScale > 0 ? rawScale : 1
     }
 
     /// Re-snaps the cell grid when the view's pixel density no longer matches
@@ -2397,7 +2437,7 @@ extension TerminalView {
     @discardableResult
     func remeasureCellDimensionIfBackingScaleChanged () -> Bool
     {
-        guard window != nil, cellDimension != nil, backingScaleFactor() != cellDimensionBackingScale else {
+        guard window != nil, cellDimension != nil, sanitizedBackingScale() != cellDimensionBackingScale else {
             return false
         }
         cellDimension = computeFontDimensions()
@@ -2709,6 +2749,9 @@ extension TerminalView {
         let directory = source.hostCurrentDirectory
         onMain { [weak self] in
             guard let self else { return }
+#if os(macOS)
+            self.refreshPreviewUrl()
+#endif
             self.terminalDelegate?.hostCurrentDirectoryUpdate(source: self, directory: directory)
 #if os(macOS)
             self.refreshPointer()
@@ -3781,18 +3824,22 @@ extension CoreGraphicsPaintHost {
                     continue
                 }
                 let geometry = placement.geometry
+                let rowEndAdd = geometry.row.addingReportingOverflow(geometry.rows)
+                let rowEnd = rowEndAdd.overflow ? Int.max : rowEndAdd.partialValue
                 guard screenRow >= geometry.row,
-                      screenRow < geometry.row + geometry.rows,
+                      screenRow < rowEnd,
                       let image = kittyRenderImage(placement) else { continue }
                 let offsetX = CGFloat(placement.pixelOffsetX) / offsetScale
                 let offsetY = CGFloat(placement.pixelOffsetY) / offsetScale
-                let rowsBelow = geometry.row + geometry.rows - 1 - screenRow
+                let rowsBelow = rowEnd - 1 - screenRow
                 let rect = CGRect(
                     x: CGFloat(geometry.column) * kittyCellWidth + offsetX,
                     y: lineOrigin.y - CGFloat(rowsBelow) * kittyCellHeight + offsetY,
                     width: max(0, CGFloat(geometry.columns) * kittyCellWidth - offsetX),
                     height: max(0, CGFloat(geometry.rows) * kittyCellHeight - offsetY))
-                guard rect.width > 0, rect.height > 0 else { continue }
+                guard rect.origin.x.isFinite, rect.origin.y.isFinite,
+                      rect.width.isFinite, rect.height.isFinite,
+                      rect.width > 0, rect.height > 0 else { continue }
                 context.saveGState()
                 context.clip(to: lineRect)
                 image.draw(in: rect)
@@ -4388,7 +4435,7 @@ extension TerminalView {
         let tick = Profiling.begin(.frameTick)
         defer { tick.end() }
         guard let viewState = captureFrameViewState() else { return }
-#if os(macOS) && canImport(MetalKit)
+#if canImport(MetalKit)
         if usesRenderLoop {
             publishFrameViewState(viewState)
             renderLoop?.signal()
@@ -4492,6 +4539,30 @@ extension TerminalView {
         updateDebugDisplay()
     }
 
+    /// Delivers `effects` on a later main-actor turn, filtering out state that
+    /// a newer frame or shutdown has superseded before the task runs.
+    func scheduleDeferredFrameSideEffects (_ effects: MainFrameEffects)
+    {
+        Task { @MainActor [weak self] in
+            guard let self, self.uiShutdownState == .active else { return }
+            var effects = effects
+            // Output can arrive, and a display-link frame can run, before this
+            // Task: report the current scroll position, and drop a size that a
+            // newer frame has already reported.
+            let (current, scrollPosition) = self.withTerminal {
+                (FrameTerminalSize(cols: $0.cols, rows: $0.rows), self.scrollPositionLocked())
+            }
+            effects.scrollPosition = scrollPosition
+            // Use the blink rows from the latest frame. The captured rows can
+            // stop a timer that a newer frame started, or start an old timer.
+            effects.blinkRows = self.publishedBlinkRows()
+            if let resized = effects.resizedTo, resized != current {
+                effects.resizedTo = nil
+            }
+            self.applyFrameSideEffects(effects)
+        }
+    }
+
     /// Hands the prepared frame to whichever renderer is active.
     func submitFrameDraw (_ prepared: PreparedFrame)
     {
@@ -4535,6 +4606,196 @@ extension TerminalView {
             viewState: viewState,
             renderer: renderer,
             target: target)
+    }
+#endif
+
+#if canImport(MetalKit)
+    /// The running render loop, or nil. Safe from any thread.
+    ///
+    /// The loop is assigned on main but read from the parse thread as well, so
+    /// every access goes through `viewStateLock`.
+    func activeRenderLoop () -> RenderLoop? {
+        viewStateLock.lock()
+        let loop = renderLoopStorage
+        viewStateLock.unlock()
+        guard let loop, loop.isRunning else { return nil }
+        return loop
+    }
+
+    var renderLoop: RenderLoop? {
+        viewStateLock.lock()
+        defer { viewStateLock.unlock() }
+        return renderLoopStorage
+    }
+
+    /// True when frames are prepared and drawn on the render loop rather than
+    /// on the main thread.
+    ///
+    /// Only the layer surface can do this: `MTKView` draws from the view
+    /// system's display cycle, which is main-thread only (io-gaps.md G1, WO-F4).
+    var usesRenderLoop: Bool {
+        activeRenderLoop() != nil
+    }
+
+    /// Whether frames are being prepared and drawn on a render loop rather
+    /// than on the main thread.
+    ///
+    /// Public because a report that names the renderer must ask what actually
+    /// ran rather than re-derive it from the launch flags — the two drifted
+    /// apart the moment the default changed, and a mislabelled row is worse
+    /// than no row.
+    public var isUsingRenderLoop: Bool {
+        usesRenderLoop
+    }
+
+    func startRenderLoopIfNeeded () {
+        guard usesMetalLayerSurfaceSetting, metalView?.needsExternalDrawCall == true,
+              renderLoop == nil else {
+            return
+        }
+        let owner = renderOwner
+        let applyEffects: @MainActor @Sendable (MainFrameEffects) -> Void = { [weak self] effects in
+            guard let self else { return }
+            var effects = effects
+            // A resize applied at once on main can come after this frame
+            // resized the terminal, and it has reported the newer size.
+            // Do not report the older one after it.
+            if let resized = effects.resizedTo {
+                let current = self.withTerminal {
+                    FrameTerminalSize(cols: $0.cols, rows: $0.rows)
+                }
+                if resized != current {
+                    effects.resizedTo = nil
+                }
+            }
+            self.applyFrameSideEffects(effects)
+        }
+        let loop = RenderLoop {
+            guard let effects = owner.renderPublishedFrame() else { return }
+            Task { @MainActor in applyEffects(effects) }
+        }
+#if !os(macOS)
+        if frameDriver?.isVisibilitySuspended == true {
+            loop.pause()
+        }
+#endif
+        viewStateLock.lock()
+        renderLoopStorage = loop
+        viewStateLock.unlock()
+        loop.start()
+    }
+
+    /// Runs `body` on the main thread with no frame in flight.
+    ///
+    /// Use it for anything structural: replacing the surface, tearing the
+    /// renderer down, drawing a frame synchronously. Must not be called while
+    /// holding the terminal lock — see `RenderLoop.frameLock`.
+    func withRenderLoopSuspended<T> (_ body: () -> T) -> T {
+        guard let renderLoop, renderLoop.isRunning else { return body() }
+        renderLoop.frameLock.lock()
+        defer { renderLoop.frameLock.unlock() }
+        return body()
+    }
+
+#if !os(macOS)
+    /// Pauses the render loop and waits for the GPU while nothing can see the
+    /// terminal, and lets it draw again when something can. Runs before the
+    /// background notification returns: iOS terminates an app that submits
+    /// GPU work in the background.
+    func holdRenderLoop (while hidden: Bool) {
+        if hidden {
+            renderLoop?.pause()
+            if !renderOwner.waitForMetalIdle() {
+#if canImport(os)
+                os_log("SwiftTerm: Metal renderer remained busy while pausing for background",
+                       log: .default, type: .error)
+#endif
+            }
+        } else {
+            if let viewState = captureFrameViewState() {
+                publishFrameViewState(viewState)
+            }
+            renderLoop?.resume()
+        }
+    }
+#endif
+
+    func stopRenderLoop () {
+        viewStateLock.lock()
+        let loop = renderLoopStorage
+        renderLoopStorage = nil
+        viewStateLock.unlock()
+        loop?.invalidate()
+    }
+
+    /// The value `usesMetalLayerSurface` starts at. `SWIFTTERM_METAL_LAYER=0`
+    /// picks the `MTKView` surface at launch, the same way `--metal` picks the
+    /// renderer at launch — an initial value, not the switch itself.
+    static let defaultUsesMetalLayerSurface =
+        ProcessInfo.processInfo.environment["SWIFTTERM_METAL_LAYER"] != "0"
+
+    /// Whether the renderer draws into a `CAMetalLayer` this view owns, which
+    /// is what lets frames be prepared and drawn on a render loop instead of
+    /// the main thread (io-gaps.md G1).
+    ///
+    /// **On by default since WO-F5.** On the bidi flood the main-thread stall
+    /// p99 is 0.03–0.12 ms against 6.9–19.1 ms for `MTKView`, with throughput
+    /// and frame production unchanged.
+    ///
+    /// Settable at runtime, like ``setUseMetal(_:)``: setting it while Metal
+    /// is active rebuilds the surface in place, so a misbehaving frame can be
+    /// compared against the other surface without relaunching and losing
+    /// whatever provoked it.
+    public var usesMetalLayerSurface: Bool {
+        get { usesMetalLayerSurfaceSetting }
+        set { try? setUsesMetalLayerSurface(newValue) }
+    }
+
+    /// Selects the Metal surface, rebuilding it if Metal is already running.
+    ///
+    /// Throws for the same reasons ``setUseMetal(_:)`` does — the rebuild can
+    /// fail to create a device, renderer or shader library — in which case the
+    /// view falls back to Core Graphics rather than keeping a dead surface.
+    public func setUsesMetalLayerSurface(_ enabled: Bool) throws {
+        guard usesMetalLayerSurfaceSetting != enabled else { return }
+        usesMetalLayerSurfaceSetting = enabled
+        // Not running Metal: the choice applies the next time it starts.
+        guard useMetalRenderer else { return }
+        try updateMetalRenderer(enabled: false)
+        try updateMetalRenderer(enabled: true)
+    }
+
+    /// Connects a surface to its renderer.
+    ///
+    /// The two surfaces are driven differently, and this is the only place
+    /// that difference lives: `MTKView` calls its delegate from the view
+    /// system's display cycle, while the layer surface has no delegate and
+    /// asks us for a frame through a closure — which is what lets a render
+    /// loop take over in WO-F4.
+    func bindSurface(_ surface: any MetalRenderTarget) -> MetalMainActorDrawDelegate? {
+        if let mtkView = surface as? MTKView {
+            let delegate = MetalMainActorDrawDelegate(terminalView: self,
+                                                       renderOwner: renderOwner)
+            mtkView.delegate = delegate
+            return delegate
+        } else if let layerView = surface as? TerminalMetalLayerView {
+            let frameSignal = frameDriver.signal
+            layerView.onNeedsDisplay = {
+                // Marking dirty, not rendering: the surface asks for a frame
+                // from the layout pass, and the render loop is what turns
+                // that into a draw on the next tick.
+                frameSignal.markDirty()
+            }
+        }
+        return nil
+    }
+
+    func unbindSurface(_ surface: (any MetalRenderTarget)?) {
+        if let mtkView = surface as? MTKView {
+            mtkView.delegate = nil
+        } else if let layerView = surface as? TerminalMetalLayerView {
+            layerView.onNeedsDisplay = nil
+        }
     }
 #endif
 
@@ -4696,7 +4957,7 @@ extension TerminalView {
     /// each tick carried the 6 ms draw.
     func requestImmediateFrame ()
     {
-#if os(macOS) && canImport(MetalKit)
+#if canImport(MetalKit)
         // Not while nothing can see the terminal: signalling the loop bypasses
         // the display link, which is where the occlusion pause lives, so this
         // is the one path that could keep a render thread drawing into an
@@ -4841,8 +5102,6 @@ extension TerminalView {
             result.metalRowsRebuilt = counters.rowsRebuilt
             result.atlasInvalidationBuildAttempts = counters.atlasInvalidationBuildAttempts
         }
-#endif
-#if os(macOS) && canImport(MetalKit)
         if let loopCounters = renderLoop?.currentCounters {
             result.renderLoopFrames = loopCounters.frames
             result.renderLoopCoalesced = loopCounters.coalesced
@@ -4858,8 +5117,6 @@ extension TerminalView {
         frameDriver?.resetCounters()
 #if canImport(MetalKit)
         renderOwner.resetMetalCounters()
-#endif
-#if os(macOS) && canImport(MetalKit)
         renderLoop?.resetCounters()
 #endif
     }
@@ -4884,9 +5141,16 @@ extension TerminalView {
         driver.onViewUpdate = { [weak self] in
             self?.applyPendingViewUpdates()
         }
+        if driver.isVisibilitySuspended {
+            renderOwner.setTerminalVisibility(.notVisible)
+        }
         driver.onVisibilityChanged = { [weak self] visible in
-            self?.renderOwner.setTerminalVisibility(
+            guard let self else { return }
+            self.renderOwner.setTerminalVisibility(
                 visible ? .potentiallyVisible : .notVisible)
+#if canImport(MetalKit) && !os(macOS)
+            self.holdRenderLoop(while: !visible)
+#endif
         }
         frameDriver = driver
     }
@@ -5382,6 +5646,14 @@ extension TerminalView {
     }
     
     public nonisolated func createImageFromBitmap(source: Terminal, bytes: inout [UInt8], width: Int, height: Int) {
+        guard width > 0, height > 0 else {
+            return
+        }
+        let (bytesPerRow, rowOverflow) = width.multipliedReportingOverflow(by: 4)
+        let (totalBytes, totalOverflow) = bytesPerRow.multipliedReportingOverflow(by: height)
+        guard !rowOverflow, !totalOverflow, bytes.count >= totalBytes else {
+            return
+        }
         let rgbColorSpace = CGColorSpaceCreateDeviceRGB()
         let bitmapInfo: CGBitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue)
         let pixelData = NSData(bytes: bytes, length: bytes.count)
@@ -5390,7 +5662,7 @@ extension TerminalView {
         }
         guard let cgimage: CGImage = CGImage(
                 width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32,
-                bytesPerRow: width * 4, space: rgbColorSpace, bitmapInfo: bitmapInfo,
+                bytesPerRow: bytesPerRow, space: rgbColorSpace, bitmapInfo: bitmapInfo,
                 provider: providerRef, decode: nil, shouldInterpolate: true,
                 intent: .defaultIntent) else {
             return
@@ -5417,10 +5689,295 @@ extension TerminalView {
         let terminalPixels = CGFloat(columns) * cellWidth * imageScale
         return CGFloat(imageWidth) > terminalPixels ? .percent(100) : .auto
     }
-   
+
+    /// ImageIO formats that support subsampled decoding without allocating the
+    /// full uncompressed pixel buffer first.
+    private nonisolated static let subsampledRasterImageTypes: Set<String> = [
+        "public.jpeg",
+        "public.heic",
+        "public.heif",
+    ]
+
+    /// Draws a lazy ImageIO `CGImage` once into an RGBA bitmap so `insertImage`
+    /// does not re-decode the source container on every stripe.
+    private nonisolated static func rasterizeInlineCGImage(_ image: CGImage) -> CGImage? {
+        let width = image.width
+        let height = image.height
+        let (bytesPerRow, overflow) = width.multipliedReportingOverflow(by: 4)
+        guard width > 0, height > 0, !overflow,
+              let context = CGContext(
+                data: nil,
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bytesPerRow: bytesPerRow,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else {
+            return nil
+        }
+        context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+        return context.makeImage()
+    }
+
+    /// Scans JPEG markers up to the first start-of-frame or scan header and
+    /// returns `true` when the bitstream uses progressive encoding (SOF2/6/10/14).
+    nonisolated static func isProgressiveJpegData(_ data: Data) -> Bool {
+        guard data.count >= 4 else { return false }
+        return data.withUnsafeBytes { raw in
+            guard let bytes = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else {
+                return false
+            }
+            let count = raw.count
+            guard bytes[0] == 0xFF, bytes[1] == 0xD8 else { return false }
+            var i = 2
+            while i + 1 < count {
+                if bytes[i] != 0xFF {
+                    return false
+                }
+                while i < count && bytes[i] == 0xFF {
+                    i += 1
+                }
+                guard i < count else { return false }
+                let marker = bytes[i]
+                i += 1
+                switch marker {
+                case 0xC2, 0xC6, 0xCA, 0xCE:
+                    return true
+                case 0xC0, 0xC1, 0xC3, 0xC5, 0xC7, 0xC9, 0xCB, 0xCD, 0xCF, 0xDA, 0xD9:
+                    return false
+                case 0x01, 0xD0...0xD8:
+                    continue
+                default:
+                    guard i + 1 < count else { return false }
+                    let segmentLength = (Int(bytes[i]) << 8) | Int(bytes[i + 1])
+                    guard segmentLength >= 2, i + segmentLength <= count else { return false }
+                    i += segmentLength
+                }
+            }
+            return false
+        }
+    }
+
+    #if canImport(ImageIO)
+    /// Returns `true` when JFIF metadata or JPEG SOF markers indicate
+    /// progressive encoding, which causes ImageIO to decode the full image on
+    /// each crop.
+    private nonisolated static func isProgressiveJpeg(data: Data, props: [CFString: Any]) -> Bool {
+        if let jfif = props[kCGImagePropertyJFIFDictionary] as? [CFString: Any],
+           (jfif[kCGImagePropertyJFIFIsProgressive] as? NSNumber)?.boolValue == true {
+            return true
+        }
+        return Self.isProgressiveJpegData(data)
+    }
+    #endif
+
+    /// Selects the smallest power-of-two divisor (2, 4, or 8) whose reduced
+    /// dimensions fit within `maximumDecodedBytes`, and returns
+    /// `max(1, max(width, height) / divisor)` as the thumbnail pixel cap.
+    /// Setting `kCGImageSourceThumbnailMaxPixelSize` at or below `longSide / 2`
+    /// lets ImageIO decode at a reduced resolution instead of decoding the full
+    /// source image first. Divisor 2 handles almost all inputs within the 4x
+    /// source ceiling; 4 and 8 cover odd-dimension rounding and narrow strips.
+    nonisolated static func subsampledInlineDecodePlan(
+        width: Int,
+        height: Int,
+        bytesPerPixel: Int,
+        maximumDecodedBytes: Int
+    ) -> (divisor: Int, maxPixelSize: Int)? {
+        guard width > 0, height > 0, bytesPerPixel > 0, maximumDecodedBytes > 0 else {
+            return nil
+        }
+        let longSide = max(width, height)
+        for divisor in [2, 4, 8] {
+            let subWidth = (width + divisor - 1) / divisor
+            let subHeight = (height + divisor - 1) / divisor
+            let (pixels, pOverflow) = Int64(subWidth).multipliedReportingOverflow(by: Int64(subHeight))
+            let (bytes, bOverflow) = pixels.multipliedReportingOverflow(by: Int64(bytesPerPixel))
+            if !pOverflow && !bOverflow && bytes > 0 && bytes <= Int64(maximumDecodedBytes) {
+                return (divisor, max(1, longSide / divisor))
+            }
+        }
+        return nil
+    }
+
+    /// Computes the maximum estimated source decoded byte size before ImageIO
+    /// decoding or subsampled downsampling.
+    nonisolated static func inlineImageSourceByteCeiling(
+        forType type: String,
+        limits: InlineImageConfiguration
+    ) -> Int64 {
+        let canDownsample = limits.downsampleOversizedImages && Self.subsampledRasterImageTypes.contains(type)
+        if canDownsample {
+            let (quadBytes, quadOverflow) = Int64(limits.maximumDecodedBytes).multipliedReportingOverflow(by: 4)
+            let cappedQuad = min(Int64(400 * 1024 * 1024), quadOverflow ? Int64.max : quadBytes)
+            return max(Int64(limits.maximumDecodedBytes), cappedQuad)
+        } else {
+            return Int64(limits.maximumDecodedBytes)
+        }
+    }
+
+    /// Decodes an untrusted inline image payload through ImageIO using
+    /// `Terminal.allowedRasterImageTypes` and the pixel and byte limits in
+    /// `terminal.options.inlineImages`. This method rejects vector formats,
+    /// document formats, and oversized images before it allocates a bitmap.
+    /// When `downsampleOversizedImages` is `true`, it downsamples JPEG and
+    /// HEIC/HEIF images whose full decoded size exceeds `maximumDecodedBytes`
+    /// while their dimensions stay within `maximumPixelDimension`. It honors
+    /// embedded EXIF orientation and DPI metadata on both macOS and iOS.
+    nonisolated static func decodeInlineImage(data: Data, terminal: Terminal) -> TTImage? {
+        let limits = terminal.options.inlineImages
+        guard !data.isEmpty,
+              limits.maximumPixelDimension > 0,
+              limits.maximumDecodedBytes > 0 else {
+            return nil
+        }
+        #if canImport(ImageIO)
+        let pngSignature: [UInt8] = [137, 80, 78, 71, 13, 10, 26, 10]
+        if data.starts(with: pngSignature),
+           !terminal.validateKittyPNGHeader(
+                data,
+                maxDimension: limits.maximumPixelDimension,
+                maxPixelBytes: limits.maximumDecodedBytes) {
+            return nil
+        }
+        let imageOptions = [kCGImageSourceShouldCache: false] as CFDictionary
+        guard let source = CGImageSourceCreateWithData(data as CFData, imageOptions),
+              let type = CGImageSourceGetType(source) as String?,
+              Terminal.allowedRasterImageTypes.contains(type),
+              let props = CGImageSourceCopyPropertiesAtIndex(source, 0, imageOptions) as? [CFString: Any],
+              let pixelWidth = props[kCGImagePropertyPixelWidth] as? Int,
+              let pixelHeight = props[kCGImagePropertyPixelHeight] as? Int,
+              pixelWidth > 0,
+              pixelHeight > 0,
+              pixelWidth <= limits.maximumPixelDimension,
+              pixelHeight <= limits.maximumPixelDimension,
+              let bytesPerPixel = Terminal.estimatedDecodedBytesPerPixel(from: props) else {
+            return nil
+        }
+        let (pixelCount, pixelOverflow) = Int64(pixelWidth).multipliedReportingOverflow(by: Int64(pixelHeight))
+        let (fullDecodedBytes, byteOverflow) = pixelCount.multipliedReportingOverflow(by: Int64(bytesPerPixel))
+        guard !pixelOverflow, !byteOverflow, fullDecodedBytes > 0 else {
+            return nil
+        }
+
+        let sourceByteCeiling = Self.inlineImageSourceByteCeiling(forType: type, limits: limits)
+        guard fullDecodedBytes <= sourceByteCeiling else {
+            return nil
+        }
+
+        func decodedImageFitsBudget(_ image: CGImage) -> Bool {
+            let decodedBpp = max(4, (image.bitsPerPixel + 7) / 8)
+            let (pixels, pOverflow) = Int64(image.width).multipliedReportingOverflow(by: Int64(image.height))
+            let (bytes, bOverflow) = pixels.multipliedReportingOverflow(by: Int64(decodedBpp))
+            return !pOverflow && !bOverflow && bytes > 0 && bytes <= Int64(limits.maximumDecodedBytes)
+        }
+
+        let orientation = (props[kCGImagePropertyOrientation] as? NSNumber)?.uint32Value ?? 1
+        let swapsAxes = orientation >= 5 && orientation <= 8
+        let needsDownsample = fullDecodedBytes > Int64(limits.maximumDecodedBytes)
+        let needsTransform = orientation != 1
+
+        let cgImage: CGImage
+        if !needsDownsample && !needsTransform {
+            guard let decoded = CGImageSourceCreateImageAtIndex(source, 0, imageOptions),
+                  decoded.width == pixelWidth,
+                  decoded.height == pixelHeight,
+                  decodedImageFitsBudget(decoded) else {
+                return nil
+            }
+            let isProgressiveJpeg = type == "public.jpeg" && Self.isProgressiveJpeg(data: data, props: props)
+            if type == "public.jpeg" && !isProgressiveJpeg {
+                cgImage = decoded
+            } else {
+                cgImage = Self.rasterizeInlineCGImage(decoded) ?? decoded
+            }
+        } else {
+            let maxPixelSize: Int
+            if needsDownsample {
+                guard let plan = Self.subsampledInlineDecodePlan(
+                    width: pixelWidth,
+                    height: pixelHeight,
+                    bytesPerPixel: bytesPerPixel,
+                    maximumDecodedBytes: limits.maximumDecodedBytes) else {
+                    return nil
+                }
+                maxPixelSize = plan.maxPixelSize
+            } else {
+                maxPixelSize = max(pixelWidth, pixelHeight)
+            }
+
+            func makeThumbnail(maxPixels: Int) -> CGImage? {
+                let options: [CFString: Any] = [
+                    kCGImageSourceCreateThumbnailFromImageAlways: true,
+                    kCGImageSourceThumbnailMaxPixelSize: maxPixels,
+                    kCGImageSourceCreateThumbnailWithTransform: true,
+                    kCGImageSourceShouldCacheImmediately: false,
+                    kCGImageSourceShouldCache: false,
+                ]
+                return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
+            }
+
+            guard let firstThumb = makeThumbnail(maxPixels: maxPixelSize),
+                  firstThumb.width > 0,
+                  firstThumb.height > 0 else {
+                return nil
+            }
+            let selectedThumb: CGImage
+            if decodedImageFitsBudget(firstThumb) {
+                selectedThumb = firstThumb
+            } else if needsDownsample {
+                let actualBpp = max(4, (firstThumb.bitsPerPixel + 7) / 8)
+                let actualBytes = Double(firstThumb.width) * Double(firstThumb.height) * Double(actualBpp)
+                let shrink = sqrt(Double(limits.maximumDecodedBytes) / actualBytes)
+                let longSide = max(firstThumb.width, firstThumb.height)
+                let retryMaxPixels = max(1, min(maxPixelSize - 1, Int(floor(Double(longSide) * shrink)) - 1))
+                guard retryMaxPixels < maxPixelSize,
+                      let retryThumb = makeThumbnail(maxPixels: retryMaxPixels),
+                      retryThumb.width > 0,
+                      retryThumb.height > 0,
+                      decodedImageFitsBudget(retryThumb) else {
+                    return nil
+                }
+                selectedThumb = retryThumb
+            } else {
+                return nil
+            }
+            cgImage = selectedThumb
+        }
+
+        func validDpi(_ key: CFString) -> CGFloat {
+            guard let raw = (props[key] as? NSNumber)?.doubleValue,
+                  raw.isFinite, raw >= 1.0, raw <= 72_000.0 else {
+                return 72.0
+            }
+            return CGFloat(raw)
+        }
+        let rawDpiWidth = validDpi(kCGImagePropertyDPIWidth)
+        let rawDpiHeight = validDpi(kCGImagePropertyDPIHeight)
+        let orientedPixelWidth = swapsAxes ? pixelHeight : pixelWidth
+        let orientedPixelHeight = swapsAxes ? pixelWidth : pixelHeight
+        let orientedDpiWidth = swapsAxes ? rawDpiHeight : rawDpiWidth
+        let orientedDpiHeight = swapsAxes ? rawDpiWidth : rawDpiHeight
+        let pointWidth = CGFloat(orientedPixelWidth) * 72.0 / orientedDpiWidth
+        let pointHeight = CGFloat(orientedPixelHeight) * 72.0 / orientedDpiHeight
+        guard pointWidth.isFinite, pointHeight.isFinite, pointWidth > 0, pointHeight > 0 else {
+            return nil
+        }
+        #if os(iOS) || os(visionOS)
+        let imageScale = CGFloat(cgImage.width) / pointWidth
+        let validScale = (imageScale.isFinite && imageScale > 0) ? imageScale : 1.0
+        return UIImage(cgImage: cgImage, scale: validScale, orientation: .up)
+        #else
+        return NSImage(cgImage: cgImage, size: CGSize(width: pointWidth, height: pointHeight))
+        #endif
+        #else
+        return nil
+        #endif
+    }
+
     public nonisolated func createImage (source: Terminal, data: Data, width widthRequest: ImageSizeRequest, height heightRequest: ImageSizeRequest, preserveAspectRatio: Bool)
     {
-        guard let img = TTImage(data: data) else {
+        guard let img = Self.decodeInlineImage(data: data, terminal: source) else {
             return
         }
         insertImage(img, terminal: source,
@@ -5438,13 +5995,23 @@ extension TerminalView {
                                   height heightRequest: ImageSizeRequest,
                                   preserveAspectRatio: Bool)
     {
-        guard let metrics = cachedImageMetricsValue() else {
+        let limits = terminal.options.inlineImages
+        guard limits.maximumDisplayDimension > 0,
+              limits.maximumDisplayRows > 0,
+              let metrics = cachedImageMetricsValue() else {
             return
         }
         let cellSize = metrics.cellSize
+        let displayScale = metrics.imageScale
+        guard image.size.width.isFinite, image.size.height.isFinite,
+              image.size.width > 0, image.size.height > 0,
+              cellSize.width.isFinite, cellSize.height.isFinite,
+              cellSize.width > 0, cellSize.height > 0,
+              displayScale.isFinite, displayScale > 0 else {
+            return
+        }
         let buffer = terminal.buffer
         var img = image
-        let displayScale = metrics.imageScale
         
         // Converts a size request in a single dimension into an absolute pixel value, where
         // the `dim` is the request, `regionSize` is the available view space, and `imageSize` is
@@ -5462,26 +6029,15 @@ extension TerminalView {
             }
         }
 
-        let widthImageSize: CGFloat
-        let heightImageSize: CGFloat
-        switch widthRequest {
-        case .auto:
-            widthImageSize = img.size.width
-        default:
-            widthImageSize = img.size.width
-        }
-        switch heightRequest {
-        case .auto:
-            heightImageSize = img.size.height
-        default:
-            heightImageSize = img.size.height
-        }
+        let widthImageSize = img.size.width
+        let heightImageSize = img.size.height
 
         let terminalRegion = CGSize(width: CGFloat(terminal.cols) * cellSize.width,
                                     height: CGFloat(terminal.rows) * cellSize.height)
         var width = getPixels (fromDim: widthRequest, regionSize: terminalRegion.width, imageSize: widthImageSize, cellSize: cellSize.width)
         var height = getPixels (fromDim: heightRequest, regionSize: terminalRegion.height, imageSize: heightImageSize, cellSize: cellSize.height)
         
+        var needsScale = false
         if preserveAspectRatio {
             switch (widthRequest, heightRequest) {
             case (.auto, .auto):
@@ -5491,13 +6047,62 @@ extension TerminalView {
             case (.auto, _):
                 width = (height * img.size.width) / img.size.height
             case (_, _):
-                img = scale (image: img, size: CGSize (width: width, height: height))
+                needsScale = true
             }
         }
-        
-        let rows = Int (ceil (height/cellSize.height))
+
+        guard width.isFinite, height.isFinite, width > 0, height > 0 else {
+            return
+        }
+
+        let maxDisplay = CGFloat(limits.maximumDisplayDimension)
+        if width > maxDisplay || height > maxDisplay {
+            if preserveAspectRatio {
+                let factor = min(maxDisplay / width, maxDisplay / height)
+                width *= factor
+                height *= factor
+            } else {
+                width = min(width, maxDisplay)
+                height = min(height, maxDisplay)
+            }
+        }
+        let maxHeightForRows = CGFloat(limits.maximumDisplayRows) * cellSize.height
+        if height > maxHeightForRows {
+            if preserveAspectRatio {
+                let factor = maxHeightForRows / height
+                width *= factor
+                height = maxHeightForRows
+            } else {
+                height = maxHeightForRows
+            }
+        }
+        guard width.isFinite, height.isFinite, width > 0, height > 0 else {
+            return
+        }
+
+        let rowsDouble = ceil (height / cellSize.height)
+        guard rowsDouble.isFinite,
+              rowsDouble >= 1 else {
+            return
+        }
+        let rows = min(limits.maximumDisplayRows, Int(rowsDouble))
+
+        if needsScale {
+            img = scale (image: img, size: CGSize (width: width, height: height))
+            guard img.size.width.isFinite, img.size.height.isFinite,
+                  img.size.width > 0, img.size.height > 0 else {
+                return
+            }
+        }
+
+        let heightRatio = img.size.height / height
+        guard heightRatio.isFinite, heightRatio > 0 else {
+            return
+        }
         
         let stripeSize = CGSize (width: width, height: cellSize.height)
+        let stripePixelWidth = max(1, Int(stripeSize.width.rounded(.up)))
+        let stripePixelHeight = max(1, Int(cellSize.height.rounded(.up)))
         var didScroll = false
         #if os(iOS) || os(visionOS)
         var srcY: CGFloat = 0
@@ -5505,7 +6110,6 @@ extension TerminalView {
         var srcY: CGFloat = img.size.height
         #endif
         
-        let heightRatio = img.size.height/height
         for _ in 0..<rows {
             #if os(macOS)
             srcY -= cellSize.height * heightRatio
@@ -5517,7 +6121,7 @@ extension TerminalView {
             srcY += cellSize.height * heightRatio
             #endif
             
-            let attachedImage = AppleImage (image: stripe, width: Int (stripeSize.width), height: Int (cellSize.height), onCol: terminal.buffer.x)
+            let attachedImage = AppleImage (image: stripe, width: stripePixelWidth, height: stripePixelHeight, onCol: terminal.buffer.x)
             buffer.attachImage(attachedImage, toLineAt: buffer.y+buffer.yBase)
 
             terminal.updateRange (buffer.y)

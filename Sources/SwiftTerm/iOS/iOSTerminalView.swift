@@ -394,9 +394,16 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
     /// reset, so the text input can tell whether output arrived since a backspace.
     nonisolated let outputGeneration = Locked(0)
 #if canImport(MetalKit)
-    var metalView: MTKView?
+    var metalView: (UIView & MetalRenderTarget)?
     private var metalDrawDelegate: MetalMainActorDrawDelegate?
-    private var useMetalRenderer = false
+    /// Prepares and draws frames off the main thread. Non-nil only for the
+    /// layer surface (io-gaps.md G1, WO-F4).
+    ///
+    /// Assigned on main, but read from the parse thread as well, so every
+    /// access goes through `viewStateLock` — see `activeRenderLoop()`.
+    var renderLoopStorage: RenderLoop?
+    var usesMetalLayerSurfaceSetting = TerminalView.defaultUsesMetalLayerSurface
+    var useMetalRenderer = false
 
     /// Whether the terminal view is currently using the Metal GPU renderer.
     ///
@@ -645,10 +652,27 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
     open override func didMoveToWindow() {
         super.didMoveToWindow()
         guard uiShutdownState == .active else { return }
+#if canImport(MetalKit)
+        // Nothing can see a frame drawn while the view is out of a window, and
+        // the render loop is the one path that does not wait for the frame
+        // driver, so it stops with the window and starts again with the next.
+        // The loop starts before the view is reported attached: it starts
+        // paused, and the attach resumes it, so the work queued while detached
+        // is drawn on the render thread rather than on main.
+        if window != nil, useMetalRenderer {
+            refreshCachedViewState()
+            startRenderLoopIfNeeded()
+        }
+#endif
         frameDriver.setWindowAttachedOnMain(window != nil)
         refreshCachedViewState()
         frameDriver.markDirty()
         updateTextBlinkLifecycle()
+#if canImport(MetalKit)
+        if window == nil {
+            stopRenderLoop()
+        }
+#endif
     }
 
 #if canImport(MetalKit)
@@ -685,7 +709,7 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
         }
     }
 
-    private func updateMetalRenderer(enabled: Bool) throws {
+    func updateMetalRenderer(enabled: Bool) throws {
         if enabled {
             if metalView != nil {
                 return
@@ -693,54 +717,78 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
             guard let device = MTLCreateSystemDefaultDevice() else {
                 throw MetalError.deviceUnavailable
             }
-            let mtkView = MTKView(frame: bounds, device: device)
-            mtkView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-            mtkView.isPaused = true
-            mtkView.enableSetNeedsDisplay = true
-            mtkView.framebufferOnly = true
-            mtkView.colorPixelFormat = .bgra8Unorm
-            mtkView.isUserInteractionEnabled = false
-            // Tag the metal layer with sRGB so the compositor color-manages our
-            // pixels the same way as a regular UIView's layer. Without this,
-            // CAMetalLayer is untagged and raw bytes are treated as
-            // already-in-display-gamut, oversaturating colors on wide-gamut
-            // displays.
-            if let metalLayer = mtkView.layer as? CAMetalLayer {
-                metalLayer.colorspace = CGColorSpace(name: CGColorSpace.sRGB)
-                // Composite through the layer when the background is translucent
-                metalLayer.isOpaque = backgroundOpacity >= 1.0
-            }
-            let renderer = try MetalTerminalRenderer(target: mtkView)
+            let surface = makeMetalView(frame: bounds, device: device)
+            let renderer = try MetalTerminalRenderer(target: surface)
             let frameSignal = frameDriver.signal
             renderer.requestRedraw = { frameSignal.markDirty() }
-            renderOwner.installMetalRenderer(renderer, needsExternalDraw: false)
-            let drawDelegate = MetalMainActorDrawDelegate(terminalView: self,
-                                                          renderOwner: renderOwner)
-            mtkView.delegate = drawDelegate
+            renderOwner.installMetalRenderer(
+                renderer,
+                needsExternalDraw: surface.needsExternalDrawCall)
+            metalDrawDelegate = bindSurface(surface)
+            // Below every other subview: the caret is out of the hierarchy
+            // while the cursor is hidden, so placing the surface relative to
+            // it can put the surface over the progress bar.
+            insertSubview(surface, at: 0)
             if let caretView = caretView {
-                insertSubview(mtkView, belowSubview: caretView)
                 caretView.disableAnimations()
                 caretView.isHidden = true
-            } else {
-                addSubview(mtkView)
             }
-            metalView = mtkView
-            metalDrawDelegate = drawDelegate
+            metalView = surface
+            startRenderLoopIfNeeded()
             setNeedsDisplay(bounds)
-            mtkView.setNeedsDisplay(mtkView.bounds)
+            surface.requestDisplay()
         } else {
             precondition(terminal == nil || !terminal.terminalLock.isLockedByCurrentThread,
                          "Metal teardown cannot wait while the terminal lock is held")
+            stopRenderLoop()
             guard renderOwner.removeMetalRenderer() else {
+                if window != nil {
+                    startRenderLoopIfNeeded()
+                }
                 throw MetalError.rendererBusy
             }
             detachMetalRendererUI()
         }
     }
 
+    /// Builds the Metal surface that ``usesMetalLayerSurface`` selects.
+    private func makeMetalView(frame: CGRect, device: MTLDevice) -> (UIView & MetalRenderTarget) {
+        if usesMetalLayerSurfaceSetting {
+            let layerView = TerminalMetalLayerView(frame: frame)
+            layerView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            layerView.isUserInteractionEnabled = false
+            layerView.renderDevice = device
+            // The renderer lays cells out at the view's scale and sizes its
+            // viewport from the drawable, so the two must agree.
+            layerView.hostContentsScale = backingScaleFactor()
+            // Composite through the layer when the background is translucent.
+            // The layer view tags itself sRGB, as the MTKView path does below.
+            layerView.metalLayer.isOpaque = backgroundOpacity >= 1.0
+            return layerView
+        }
+        let mtkView = MTKView(frame: frame, device: device)
+        mtkView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        mtkView.isPaused = true
+        mtkView.enableSetNeedsDisplay = true
+        mtkView.framebufferOnly = true
+        mtkView.colorPixelFormat = .bgra8Unorm
+        mtkView.isUserInteractionEnabled = false
+        // Tag the metal layer with sRGB so the compositor color-manages our
+        // pixels the same way as a regular UIView's layer. Without this,
+        // CAMetalLayer is untagged and raw bytes are treated as
+        // already-in-display-gamut, oversaturating colors on wide-gamut
+        // displays.
+        if let metalLayer = mtkView.layer as? CAMetalLayer {
+            metalLayer.colorspace = CGColorSpace(name: CGColorSpace.sRGB)
+            // Composite through the layer when the background is translucent
+            metalLayer.isOpaque = backgroundOpacity >= 1.0
+        }
+        return mtkView
+    }
+
     /// Detaches the Metal surface after the render owner has released it.
     private func detachMetalRendererUI() {
-        metalView?.delegate = nil
+        unbindSurface(metalView)
         metalView?.removeFromSuperview()
         metalView = nil
         metalDrawDelegate = nil
@@ -822,6 +870,7 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
         uiShutdownState = .stopping
         frameDriver.shutdown()
 #if canImport(MetalKit)
+        stopRenderLoop()
         if useMetalRenderer {
             guard renderOwner.removeMetalRenderer() else { return false }
             detachMetalRendererUI()
@@ -1030,13 +1079,21 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
                     pixelCount: height))
         }
 
-        let col = Int (point.x / cellDimension.width)
-        let row = Int (point.y / cellDimension.height)
+        let displayBuffer = terminal.displayBuffer
+        let maxRow = max(0, displayBuffer.lines.count - 1)
+        let row = terminalCellIndex(
+            offset: point.y,
+            cellSize: cellDimension.height,
+            minIndex: -1,
+            maxIndex: maxRow)
         if row < 0 {
             return (Position(col: 0, row: 0), toInt (point))
         }
-        var logicalColumn = min(max(0, col), terminal.cols - 1)
-        let displayBuffer = terminal.displayBuffer
+        var logicalColumn = terminalCellIndex(
+            offset: point.x,
+            cellSize: cellDimension.width,
+            minIndex: 0,
+            maxIndex: max(0, terminal.cols - 1))
         if row < displayBuffer.lines.count,
            let bidiLayout = TerminalBidi.layout(row: row, buffer: displayBuffer,
                                                 cols: terminal.cols, terminal: terminal,
@@ -1149,6 +1206,21 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
         }
     }
 
+    /// Whether a single tap can skip waiting for the double tap to fail: the view is
+    /// not first responder, no application tracks the mouse and the tap does not
+    /// activate a link, so `singleTap(_:)` would only make the view first responder.
+    func singleTapSkipsDoubleTapWait(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        // Same test as doubleTap(_:): while a tracking application is active, an unfocused
+        // double tap must reach doubleTap(_:) still unfocused so that it only focuses,
+        // even when shift or a selection keeps the single tap from forwarding a click.
+        guard !isFirstResponder,
+              !(allowMouseReporting && withTerminal({ $0.mouseMode.sendButtonPress() })) else {
+            return false
+        }
+        let touchType = (gestureRecognizer as? TerminalTapGestureRecognizer)?.touchType
+        return linkRequestForTap(at: gestureRecognizer.location(in: self), touchType: touchType) == nil
+    }
+
     /// Returns the link at a point in the view's coordinates, or nil when the
     /// point is not on a link.
     ///
@@ -1199,7 +1271,19 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
         }
 
         guard isFirstResponder else {
-            _ = becomeFirstResponder()
+            let point = gestureRecognizer.location(in: self)
+            let timestamp = (gestureRecognizer as? TerminalTapGestureRecognizer)?.firstTouchTimestamp
+            focusTap = withTerminal { terminal in
+                guard let timestamp, !(allowMouseReporting && terminal.mouseMode.sendButtonPress()) else { return nil }
+                // The host can scroll the buffer as soon as the keyboard starts to show.
+                let position = calculateTapHitLocked(point: point).grid
+                let buffer = terminal.displayBuffer
+                guard position.row < buffer.lines.count else { return nil }
+                let line = buffer.lines[position.row]
+                return FocusTap(timestamp: timestamp, position: position, columns: buffer.cols,
+                                line: line, recycleGeneration: line.recycleGeneration)
+            }
+            if !becomeFirstResponder() { focusTap = nil }
             return
         }
 
@@ -1253,6 +1337,28 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
         frameDriver.markDirty()
     }
     
+    /// Uses the original buffer position only for the sequence that began by focusing.
+    private func selectionTapHit(_ gestureRecognizer: UITapGestureRecognizer) -> Position {
+        defer { focusTap = nil }
+        let point = gestureRecognizer.location(in: self)
+        let timestamp = (gestureRecognizer as? TerminalTapGestureRecognizer)?.firstTouchTimestamp
+        return withTerminal { terminal in
+            let buffer = terminal.displayBuffer
+            if let focusTap, timestamp == focusTap.timestamp, let line = focusTap.line,
+               line.recycleGeneration == focusTap.recycleGeneration, buffer.cols == focusTap.columns {
+                let original = focusTap.position
+                if original.row < buffer.lines.count, buffer.lines[original.row] === line {
+                    return original
+                }
+                // A full scrollback can trim old rows during a height-only resize.
+                if let row = buffer.absoluteRow(of: line) {
+                    return Position(col: original.col, row: row)
+                }
+            }
+            return calculateTapHitLocked(point: point).grid
+        }
+    }
+
     @objc func doubleTap (_ gestureRecognizer: UITapGestureRecognizer)
     {
         guard gestureRecognizer.view != nil else { return }
@@ -1271,7 +1377,7 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
         }
 
         if tapAction(tapCount: 2, gestureRecognizer: gestureRecognizer) == .selectWord {
-            let hit = calculateTapHit(gesture: gestureRecognizer).grid
+            let hit = selectionTapHit(gestureRecognizer)
             userSelectionGesture {
                 withTerminal { terminal in
                     selection.selectWordOrExpression(at: hit, in: terminal.displayBuffer)
@@ -1293,7 +1399,7 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
         }
 
         if tapAction(tapCount: 3, gestureRecognizer: gestureRecognizer) == .selectLine {
-            let hit = calculateTapHit(gesture: gestureRecognizer).grid
+            let hit = selectionTapHit(gestureRecognizer)
             userSelectionGesture {
                 withTerminal { _ in selection.select(row: hit.row) }
             }
@@ -1690,15 +1796,19 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
         let singleTap = TerminalTapGestureRecognizer (target: self, action: #selector(singleTap(_:)))
         addGestureRecognizer(singleTap)
         
-        let doubleTap = UITapGestureRecognizer (target: self, action: #selector(doubleTap(_:)))
+        let doubleTap = TerminalTapGestureRecognizer (target: self, action: #selector(doubleTap(_:)))
         doubleTap.numberOfTapsRequired = 2
         addGestureRecognizer(doubleTap)
 
-        let tripleTap = UITapGestureRecognizer (target: self, action: #selector(tripleTap(_:)))
+        let tripleTap = TerminalTapGestureRecognizer (target: self, action: #selector(tripleTap(_:)))
         tripleTap.numberOfTapsRequired = 3
         addGestureRecognizer(tripleTap)
 
-        singleTap.require(toFail: doubleTap)
+        // A tap that only focuses the terminal does not wait for the double
+        // tap to fail; the delegate keeps that wait for every other tap.
+        let tapDelegate = SingleTapGestureDelegate(terminalView: self, doubleTap: doubleTap)
+        singleTapDelegate = tapDelegate
+        singleTap.delegate = tapDelegate
         doubleTap.require(toFail: tripleTap)
     }
 
@@ -2357,7 +2467,15 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
     }
     
     nonisolated func scale (image: UIImage, size: CGSize) -> UIImage {
+        guard image.size.width.isFinite, image.size.height.isFinite,
+              image.size.width > 0, image.size.height > 0,
+              size.width.isFinite, size.height.isFinite,
+              size.width > 0, size.height > 0,
+              size.width <= 32_768, size.height <= 32_768 else {
+            return image
+        }
         UIGraphicsBeginImageContext(size)
+        defer { UIGraphicsEndImageContext() }
         
         let srcRatio = image.size.height/image.size.width
         let scaledRatio = size.width/size.height
@@ -2373,14 +2491,29 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
         }
         image.draw (in: dstRect)
         
-        let ret = UIGraphicsGetImageFromCurrentImageContext() ?? image
-        UIGraphicsEndImageContext()
-        return ret
+        return UIGraphicsGetImageFromCurrentImageContext() ?? image
     }
     
     nonisolated func drawImageInStripe (image: TTImage, srcY: CGFloat, width: CGFloat, srcHeight: CGFloat, dstHeight: CGFloat, size: CGSize) -> TTImage? {
-        let srcRect = CGRect(x: 0, y: CGFloat(srcY), width: image.size.width, height: srcHeight)
-        guard let cropCG = image.cgImage?.cropping(to: srcRect) else {
+        guard image.size.width.isFinite, image.size.height.isFinite,
+              image.size.width > 0, image.size.height > 0,
+              srcY.isFinite, width.isFinite, srcHeight.isFinite, dstHeight.isFinite,
+              size.width.isFinite, size.height.isFinite,
+              width > 0, srcHeight > 0, dstHeight > 0,
+              size.width > 0, size.height > 0,
+              size.width <= 32_768, size.height <= 32_768 else {
+            return nil
+        }
+        guard let source = image.cgImage else {
+            return nil
+        }
+        let scaleX = CGFloat(source.width) / image.size.width
+        let scaleY = CGFloat(source.height) / image.size.height
+        let srcRect = CGRect(x: 0,
+                             y: srcY * scaleY,
+                             width: image.size.width * scaleX,
+                             height: srcHeight * scaleY).integral
+        guard let cropCG = source.cropping(to: srcRect) else {
             return nil
         }
         let uicrop = UIImage (cgImage: cropCG)
@@ -2388,6 +2521,7 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
         let destRect = CGRect(x: 0, y: 0, width: width, height: dstHeight)
         
         UIGraphicsBeginImageContextWithOptions(size, false, 0.0)
+        defer { UIGraphicsEndImageContext() }
         guard let ctx = UIGraphicsGetCurrentContext() else {
             return nil
         }
@@ -2396,9 +2530,7 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
 
         uicrop.draw(in: destRect)
         
-        let stripe = UIGraphicsGetImageFromCurrentImageContext()
-        UIGraphicsEndImageContext()
-        return stripe
+        return UIGraphicsGetImageFromCurrentImageContext()
     }
 
     func updateScroller ()
@@ -2625,6 +2757,11 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
 #if canImport(MetalKit)
         if useMetalRenderer, let metalView = metalView {
             metalView.frame = bounds
+            if sizeChanged, window != nil, frameDriver?.isVisibilitySuspended != true,
+               bounds.width > 0, bounds.height > 0,
+               let layerView = metalView as? TerminalMetalLayerView {
+                presentResizedFrame(layerView)
+            }
             frameDriver.markDirty()
         } else {
 	    if sizeChanged || originChanged {
@@ -2639,6 +2776,44 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
 
         lastLayoutBounds = currentBounds
     }
+
+#if canImport(MetalKit)
+    /// Draws the resized layer surface inside the layout's Core Animation
+    /// transaction.
+    ///
+    /// The layer takes its new bounds in this transaction. A frame drawn on
+    /// the render loop instead is presented outside it: until it lands, the
+    /// previous drawable is shown scaled to the new bounds, and during a
+    /// rotation the system holds the transition for it, so the text stays
+    /// stretched for an instant before the rotation moves. `sizeChanged`
+    /// has already run in `processSizeChange` during this layout; the other
+    /// side effects of the frame (scroller, accessibility) run on a later
+    /// main-actor turn.
+    private func presentResizedFrame(_ surface: TerminalMetalLayerView) {
+        withRenderLoopSuspended {
+            // One frame can be in flight, and the renderer drops a frame that
+            // finds it there, which would leave the resize to the loop.
+            guard renderOwner.waitForMetalIdle() else { return }
+            // The drawable size changes here, with no frame acquiring one.
+            surface.layoutIfNeeded()
+            guard let viewState = captureFrameViewState() else { return }
+            // The loop's next frame reads the published state; it must see
+            // the new bounds, not the ones from before the resize.
+            publishFrameViewState(viewState)
+            let prepared = prepareFrame(viewState: viewState)
+            if prepared == nil {
+                guard refreshSnapshotForMetal() else { return }
+            }
+            surface.setPresentsWithTransaction(true)
+            defer { surface.setPresentsWithTransaction(false) }
+            renderOwner.renderMetal()
+            renderOwner.discardPreparedMetalSnapshot()
+            guard let prepared else { return }
+            updateCursorPosition(from: prepared.cursor, rowCount: prepared.cursorRowCount)
+            scheduleDeferredFrameSideEffects(prepared.mainEffects)
+        }
+    }
+#endif
 
     open override var contentOffset: CGPoint {
         didSet {
@@ -4348,6 +4523,17 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
     nonisolated let kittyClipboardBridge = AppleKittyClipboardBridge()
     private var pointerScrollAccumulator = WheelDistanceAccumulator<ProgramScrollRoute>()
     private var pointerScrollDelegate: PointerScrollGestureDelegate?
+    private var singleTapDelegate: SingleTapGestureDelegate?
+    /// First tap's buffer position before its focus action can resize the terminal.
+    private var focusTap: FocusTap?
+
+    private struct FocusTap {
+        let timestamp: TimeInterval
+        let position: Position
+        let columns: Int
+        weak var line: BufferLine?
+        let recycleGeneration: UInt64
+    }
 }
 
 @MainActor
@@ -4360,6 +4546,23 @@ private final class PointerScrollGestureDelegate: NSObject, UIGestureRecognizerD
 
     func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
         terminalView?.shouldCapturePointerScroll(gestureRecognizer) ?? false
+    }
+}
+
+@MainActor
+private final class SingleTapGestureDelegate: NSObject, UIGestureRecognizerDelegate {
+    private weak var terminalView: TerminalView?
+    private weak var doubleTap: UIGestureRecognizer?
+
+    init(terminalView: TerminalView, doubleTap: UIGestureRecognizer) {
+        self.terminalView = terminalView
+        self.doubleTap = doubleTap
+    }
+
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                           shouldRequireFailureOf otherGestureRecognizer: UIGestureRecognizer) -> Bool {
+        guard otherGestureRecognizer === doubleTap else { return false }
+        return !(terminalView?.singleTapSkipsDoubleTapWait(gestureRecognizer) ?? false)
     }
 }
 
