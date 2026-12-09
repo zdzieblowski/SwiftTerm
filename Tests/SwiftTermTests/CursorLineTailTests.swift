@@ -166,6 +166,54 @@ final class CursorLineTailTests {
         #expect(text(t, 0) == "user@example.com's password: X")
     }
 
+    // The saved cursor's row is compared before reflow moves the rows: with
+    // more history than rows, and a long history line that reflows, it still
+    // comes back.
+    @Test func theSavedCursorComesBackWithHistoryAbove() {
+        let t = make(cols: 80)
+        t.feed(text: String(repeating: "h", count: 40) + "\r\n")
+        for i in 1...8 { t.feed(text: "line \(i)\r\n") }
+        t.feed(text: "user@example.com's password: \u{1b}7")
+        let row = t.buffer.y
+        t.resize(cols: 25, rows: 6)
+        t.resize(cols: 80, rows: 6)
+        t.feed(text: "\u{1b}8X")
+        #expect(text(t, t.buffer.y) == "user@example.com's password: X")
+        #expect(t.buffer.y == row)
+    }
+
+    // A DECSC after the narrowing is the program's latest: it isn't replaced
+    // by the saved cursor from before the narrowing.
+    @Test func aCursorSavedAfterTheNarrowingStays() {
+        let t = make(cols: 80)
+        t.feed(text: "\u{1b}7user@example.com's password: ")
+        t.resize(cols: 12, rows: 6)
+        t.feed(text: "\u{1b}7")
+        t.resize(cols: 80, rows: 6)
+        #expect(text(t, 0) == "user@example.com's password: ")
+        t.feed(text: "\u{1b}8X")
+        #expect(text(t, 0) != "Xser@example.com's password: ")
+        #expect(t.buffer.x != 1)
+    }
+
+    @Test func clearingTheScrollbackDropsWhatWasKept() {
+        let t = make(cols: 80)
+        t.feed(text: "user@example.com's password: ")
+        t.resize(cols: 12, rows: 6)
+        t.buffer.clearScrollback()
+        t.resize(cols: 80, rows: 6)
+        #expect(text(t, 0) == "user@example")
+    }
+
+    @Test func aRowsAndColumnsResizePutsThePromptBack() {
+        let t = make(cols: 80, rows: 6)
+        t.feed(text: "first\r\nuser@example.com's password: ")
+        t.resize(cols: 12, rows: 4)
+        t.resize(cols: 80, rows: 8)
+        #expect(text(t, t.buffer.y) == "user@example.com's password: ")
+        #expect(t.buffer.x == 29)
+    }
+
     @Test func clearingDropsWhatWasKept() {
         let t = make(cols: 80)
         t.feed(text: "\u{1b}[50Gtail-text\r")

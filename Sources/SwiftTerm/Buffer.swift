@@ -1066,9 +1066,19 @@ public final class Buffer {
         // wrap stays pending, as in xterm and Ghostty.
         var cursorColumns = columnsBeforeCursor
         var savedColumns = savedPendingWrap ? savedX + 1 : savedX
+        // Whether the saved cursor is on the cursor's line, taken before any
+        // row change or reflow (they move y and savedY by different amounts).
+        let savedOnCursorLine = savedY == y
+        // This resize cuts or puts back the line (and sets the saved cursor).
+        let changesCut = cols != newCols
         // Before any line is resized: is the cut-off end of the cursor's
-        // line (see keepCursorLineTail) still good to put back?
+        // line (see keepCursorLineTail) still good to put back? Its saved
+        // cursor comes back too only if nothing saved the cursor since.
         let restorable = cols < newCols ? restorableCut () : nil
+        let restoresSaved = restorable.map {
+            savedOnCursorLine && $0.savedColumns != nil
+                && $0.savedXAfterCut == savedX && $0.savedPendingWrapAfterCut == savedPendingWrap
+        } ?? false
         if cols > newCols, let cut = cutCursorLine, !isUntouched (cut) {
             cutCursorLine = nil
         }
@@ -1170,7 +1180,8 @@ public final class Buffer {
             // trim below cuts its end off, the end is kept, to be put back if
             // the terminal widens again before anything writes to that line.
             if cols > newCols {
-                keepCursorLineTail (newCols: newCols, cursorColumns: cursorColumns, savedColumns: savedColumns)
+                keepCursorLineTail (newCols: newCols, cursorColumns: cursorColumns,
+                                    savedColumns: savedOnCursorLine ? savedColumns : nil)
                 // Trim the end of the line off if cols shrunk
                 // lines.count, not lines.maxLength (see the widen loop above).
                 for i in 0..<lines.count {
@@ -1182,9 +1193,8 @@ public final class Buffer {
                     cutCursorLine?.generation = line.generation
                 }
             } else if cols < newCols, let cut = restorable {
-                let (cursor, saved) = restoreCursorLineTail (cut, newCols: newCols)
-                cursorColumns = cursor
-                if let saved {
+                cursorColumns = restoreCursorLineTail (cut, newCols: newCols)
+                if restoresSaved, let saved = cut.savedColumns {
                     savedColumns = saved
                 }
             }
@@ -1212,13 +1222,19 @@ public final class Buffer {
             pendingWrap = cursorColumns >= newCols
             savedX = min (savedColumns, newCols - 1)
             savedPendingWrap = savedColumns >= newCols
+            // A later DECSC changes these: then the saved cursor isn't put back.
+            if changesCut {
+                cutCursorLine?.savedXAfterCut = savedX
+                cutCursorLine?.savedPendingWrapAfterCut = savedPendingWrap
+            }
         }
     }
     
     /// The end of the cursor's line that a narrowing cut off: the line (and
     /// which use of it, as lines are recycled), its change counter right
     /// after the cut, the width it was cut to, a copy of it as it was before
-    /// the cut, and the cursor (and saved cursor, if on that line) then.
+    /// the cut, and the cursor (and saved cursor, if on that line) then; and
+    /// the saved cursor as the resize left it, to tell a later DECSC.
     private struct CutCursorLine {
         let line: BufferLine
         let recycled: UInt64
@@ -1228,6 +1244,8 @@ public final class Buffer {
         let fullLength: Int
         let cursorColumns: Int
         let savedColumns: Int?
+        var savedXAfterCut = -1
+        var savedPendingWrapAfterCut = false
     }
     private var cutCursorLine: CutCursorLine? = nil
 
@@ -1263,7 +1281,7 @@ public final class Buffer {
     /// that redraws its line after the resize writes to it, and the copy is
     /// then dropped. Narrower again with nothing written since: the copy
     /// already kept still holds the whole line.
-    private func keepCursorLineTail (newCols: Int, cursorColumns: Int, savedColumns: Int)
+    private func keepCursorLineTail (newCols: Int, cursorColumns: Int, savedColumns: Int?)
     {
         if let cut = cutCursorLine {
             cutCursorLine?.width = min (cut.width, newCols)
@@ -1279,16 +1297,17 @@ public final class Buffer {
         guard !line.isWrapped, next?.isWrapped != true, length > newCols else {
             return
         }
+        // Only the cells are put back: the copy holds no images.
+        let full = BufferLine (from: line)
+        full.images = nil
         cutCursorLine = CutCursorLine (line: line, recycled: line.recycleGeneration, generation: 0,
-                                       width: newCols, full: BufferLine (from: line), fullLength: length,
-                                       cursorColumns: cursorColumns,
-                                       savedColumns: savedY == y ? savedColumns : nil)
+                                       width: newCols, full: full, fullLength: length,
+                                       cursorColumns: cursorColumns, savedColumns: savedColumns)
     }
 
     /// After a widening (its lines already widened): the cut line gets its
-    /// end back, as much as now fits, and the cursor (and a saved cursor
-    /// that was on it) where it was. Returns those columns.
-    private func restoreCursorLineTail (_ cut: CutCursorLine, newCols: Int) -> (cursor: Int, saved: Int?)
+    /// end back, as much as now fits. Returns the cursor's columns then.
+    private func restoreCursorLineTail (_ cut: CutCursorLine, newCols: Int) -> Int
     {
         let end = min (cut.fullLength, newCols)
         if end > cut.width {
@@ -1300,7 +1319,7 @@ public final class Buffer {
             cutCursorLine?.width = newCols
             cutCursorLine?.generation = cut.line.generation
         }
-        return (cut.cursorColumns, savedY == y ? cut.savedColumns : nil)
+        return cut.cursorColumns
     }
 
     /// Removes the scrollback history (the lines above the visible screen)
