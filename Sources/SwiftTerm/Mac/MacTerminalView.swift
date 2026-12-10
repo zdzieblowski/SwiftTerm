@@ -455,6 +455,12 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
     var _lineSpacing: CGFloat = 1.0
     var terminal: Terminal!
 
+    /// The terminal engine behind this view (its buffer, cursor and lines),
+    /// for hosts that need to read what's on screen.
+    public func getTerminal() -> Terminal {
+        terminal
+    }
+
     /// Marked (uncommitted) text from an input source (IME, dictation, etc.).
     private var markedTextStorage: NSAttributedString?
     private var markedSelectedRange: NSRange = NSRange(location: NSNotFound, length: 0)
@@ -1555,7 +1561,7 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
                     scrollerStyle: scrollerStyle)
                 scroller.constraints.first(where: { $0.firstAttribute == .width })?.constant = width
                 scroller.alphaValue = scrollerStyle == .overlay ? 0 : 1
-                scroller.isHidden = scrollerStyle == .overlay
+                scroller.isHidden = scrollerStyle == .overlay || !showsScroller
                 overlayScrollerIndicator?.isHidden = true
                 overlayScrollerIndicator?.alphaValue = 0
                 window?.invalidateCursorRects(for: self)
@@ -1564,6 +1570,25 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
             overlayScrollerHideTimer = nil
             if oldValue != scrollerStyle, cellDimension != nil,
                frame.width > 0, frame.height > 0 {
+                _ = processSizeChange(newSize: frame.size)
+            }
+        }
+    }
+
+    /// False: the view never shows its own scroller (a host that draws its
+    /// own, outside the view, from ``scrollPosition``, ``scrollThumbsize``
+    /// and ``scroll(toPosition:)``). The legacy style then reserves no width.
+    public var showsScroller: Bool = true {
+        didSet {
+            guard oldValue != showsScroller, scroller != nil else { return }
+            if showsScroller {
+                scroller.isHidden = scrollerStyle == .overlay
+                scroller.alphaValue = scrollerStyle == .overlay ? 0 : 1
+            } else {
+                hideOverlayScroller(animated: false)
+            }
+            window?.invalidateCursorRects(for: self)
+            if cellDimension != nil, frame.width > 0, frame.height > 0 {
                 _ = processSizeChange(newSize: frame.size)
             }
         }
@@ -1658,7 +1683,7 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
     }
 
     private var reservedScrollerWidth: CGFloat {
-        guard scroller?.isHidden != true, scrollerStyle == .legacy else {
+        guard showsScroller, scroller?.isHidden != true, scrollerStyle == .legacy else {
             return 0
         }
         return scrollerWidth
@@ -1831,7 +1856,7 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
 
     /// Shows the overlay scroller and restarts its fade delay.
     func showOverlayScroller() {
-        guard scrollerStyle == .overlay, scroller.isEnabled else { return }
+        guard showsScroller, scrollerStyle == .overlay, scroller.isEnabled else { return }
         overlayScrollerHideTimer?.invalidate()
         overlayScrollerFadeGeneration += 1
         scroller.isHidden = false

@@ -125,6 +125,15 @@ public struct Attribute: Equatable, Hashable, Sendable {
             lhs.underlineColor == rhs.underlineColor
     }
     
+    /// The same attribute with another foreground colour (for a host that
+    /// recolours cells already on screen, such as highlighted words).
+    public func withForeground (_ color: Color) -> Attribute
+    {
+        var copy = self
+        copy.fg = color
+        return copy
+    }
+
     // Returns an attribute with just the colors
     func justColor () -> Attribute
     {
