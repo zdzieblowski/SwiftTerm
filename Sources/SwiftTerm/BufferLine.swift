@@ -1011,6 +1011,19 @@ public final class BufferLine: CustomDebugStringConvertible {
         return 0
     }
 
+    /// Like getTrimmedLength, but a blank cell with a style (an erase's
+    /// background colour, say) counts too. OSC 133 marks alone don't.
+    func getStyledLength () -> Int
+    {
+        let unmarked = ~PackedCell.semanticContentMask
+        for i in (0..<storage.count).reversed() {
+            if storage.rawCell(at: i).rawValue & unmarked != 0 {
+                return min (i + max (Int(storage.width(at: i)), 1), storage.count)
+            }
+        }
+        return 0
+    }
+
     /// The trimmed length of the first `limit` cells. Reflow uses it while a
     /// row can still have old cells after the new width.
     func getTrimmedLength (limit: Int) -> Int
