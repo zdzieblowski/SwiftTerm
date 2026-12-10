@@ -157,6 +157,53 @@ final class CursorLineTailTests {
         TerminalTestHarness.assertCursor(t.buffer, col: 12, row: 0)
     }
 
+    @Test func aPartialWideningStopsBeforeAWideCharacterThatDoesntFit() {
+        let t = make(cols: 40)
+        t.feed(text: "abcde中文fgh")
+        t.resize(cols: 4, rows: 6)
+        // 文 takes columns 7 and 8: at 8 columns only its first half fits.
+        t.resize(cols: 8, rows: 6)
+        #expect(text(t, 0) == "abcde中")
+        let line = t.buffer.lines[t.buffer.yBase]
+        #expect(line[7].code == 0)
+        #expect(line[7].width != 2)
+        t.resize(cols: 40, rows: 6)
+        #expect(text(t, 0) == "abcde中文fgh")
+        TerminalTestHarness.assertCursor(t.buffer, col: 12, row: 0)
+    }
+
+    @Test func aBackgroundAfterTheTextComesBack() {
+        let t = make(cols: 40)
+        // A prompt with a coloured end: the erase fills the rest in blue.
+        t.feed(text: "Password:\u{1b}[44m\u{1b}[K\u{1b}[0m")
+        t.resize(cols: 5, rows: 6)
+        t.resize(cols: 40, rows: 6)
+        #expect(text(t, 0) == "Password:")
+        let line = t.buffer.lines[t.buffer.yBase]
+        #expect(line[9].attribute.bg == .ansi256(code: 4))
+        #expect(line[39].attribute.bg == .ansi256(code: 4))
+        TerminalTestHarness.assertCursor(t.buffer, col: 9, row: 0)
+    }
+
+    @Test func theCursorColumnComesBackWithNoTextCut() {
+        let t = make(cols: 80)
+        t.feed(text: "Password:\u{1b}[41G")
+        TerminalTestHarness.assertCursor(t.buffer, col: 40, row: 0)
+        t.resize(cols: 20, rows: 6)
+        t.resize(cols: 80, rows: 6)
+        #expect(text(t, 0) == "Password:")
+        TerminalTestHarness.assertCursor(t.buffer, col: 40, row: 0)
+    }
+
+    @Test func theCursorColumnIsntPutBackAfterAWrite() {
+        let t = make(cols: 80)
+        t.feed(text: "Password:\u{1b}[41G")
+        t.resize(cols: 20, rows: 6)
+        t.feed(text: "\r\u{1b}[KPassword:")
+        t.resize(cols: 80, rows: 6)
+        TerminalTestHarness.assertCursor(t.buffer, col: 9, row: 0)
+    }
+
     @Test func theSavedCursorComesBackWithTheLine() {
         let t = make(cols: 40)
         t.feed(text: "user@example.com's password: \u{1b}7")
